@@ -178,9 +178,48 @@ def dot(x: float) -> str:
     return "🟢" if x >= 0 else "🔴"
 
 
+def sq(x: float) -> str:
+    """Green/red square for profit/loss."""
+    return "🟩" if x >= 0 else "🟥"
+
+
 def bar(frac: float, n: int = 10) -> str:
+    """Progress toward a goal: green boxes."""
     k = round(max(0.0, min(1.0, frac)) * n)
-    return "▰" * k + "▱" * (n - k)
+    return "🟩" * k + "⬜" * (n - k)
+
+
+def risk_bar(used: float, n: int = 10) -> str:
+    """How much of a loss limit is used: green while safe, yellow when getting close, red near the limit."""
+    k = round(max(0.0, min(1.0, used)) * n)
+    color = "🟩" if used < 0.5 else ("🟨" if used < WARN_AT else "🟥")
+    return color * k + "⬜" * (n - k)
+
+
+def pnl_bar(roi: float, n: int = 10) -> str:
+    """ROI on margin as boxes: each box is 10%; green when in profit, red when in loss."""
+    k = min(n, round(abs(roi) / 10))
+    if k == 0 and abs(roi) >= 0.5:
+        k = 1
+    return sq(roi) * k + "⬜" * (n - k)
+
+
+def split_bar(long_usd: float, short_usd: float, n: int = 10) -> str:
+    total = long_usd + short_usd
+    if total <= 0:
+        return "⬜" * n
+    kl = round(n * long_usd / total)
+    return "🟩" * kl + "🟥" * (n - kl)
+
+
+def age(ts: Any) -> str:
+    dt = parse_ts(ts)
+    if not dt:
+        return "—"
+    secs = max(0, int((now_utc() - dt).total_seconds()))
+    d, rem = divmod(secs, 86400)
+    h, rem = divmod(rem, 3600)
+    return f"{d}d {h}h" if d else (f"{h}h {rem // 60}m" if h else f"{rem // 60}m")
 
 
 def now_utc() -> datetime:
@@ -214,17 +253,42 @@ def upnl(p: dict, mark: float) -> float:
     return (mark - float(p["entry_price"])) * float(p["qty"]) * (1 if p["side"] == "long" else -1)
 
 
-def pos_block(p: dict, mark: Optional[float]) -> str:
-    head = f"<b>{esc(p['market'])}</b> {p['side'].upper()} ×{p['leverage']} · {usd(p['size_usd'])}"
-    if mark is None:
-        return f"⚪ {head}\n   Entry {price(p['entry_price'])} · mark n/a"
-    pl = upnl(p, mark)
+def pos_block(p: dict, mark: Optional[float], full: bool = False) -> str:
+    """Position card with a green/red ROI meter. `full` adds TP/SL scenarios, age and notional detail."""
+    long = p["side"] == "long"
+    side = "LONG" if long else "SHORT"
+    entry, size, lev = float(p["entry_price"]), float(p["size_usd"]), p["leverage"]
     margin = float(p.get("margin") or 0)
-    roi = f" ({pl / margin * 100:+.1f}% on margin)" if margin else ""
-    return (
-        f"{dot(pl)} {head}\n   Entry {price(p['entry_price'])} → {price(mark)}\n"
-        f"   PnL <b>{usd(pl, True)}</b>{roi}"
-    )
+    if mark is None:
+        return f"⚪ <b>{esc(p['market'])}</b> {side} ×{lev}\n   Entry {price(entry)} · mark unavailable · size {usd(size)}"
+    pl = upnl(p, mark)
+    roi = pl / margin * 100 if margin else 0.0
+    move = (mark / entry - 1) * 100 if entry else 0.0
+    lines = [
+        f"{sq(pl)} <b>{esc(p['market'])}</b> {'📈' if long else '📉'} {side} ×{lev}",
+        f"{pnl_bar(roi)}  <b>{roi:+.1f}%</b>",
+        f"PnL <b>{usd(pl, True)}</b> · size {usd(size)} · margin {usd(margin)}",
+        f"Entry {price(entry)} → mark <b>{price(mark)}</b> ({move:+.2f}%)",
+    ]
+    for key, icon, name in (("tp_price", "🎯", "TP"), ("sl_price", "🛑", "SL")):
+        lvl = p.get(key)
+        if lvl is None:
+            if full:
+                lines.append(f"{icon} {name}: not set")
+            continue
+        lvl = float(lvl)
+        away = (lvl / mark - 1) * 100 if mark else 0.0
+        extra = f" → <b>{usd(upnl(p, lvl), True)}</b> if hit" if full else ""
+        lines.append(f"{icon} {name} {price(lvl)} ({abs(away):.2f}% away){extra}")
+    if full:
+        lines.append(f"⏱ Open for {age(p.get('opened_at'))}")
+    return "\n".join(lines)
+
+
+def tpsl_price(side: str, kind: str, mark: float, pct: float) -> float:
+    """Price `pct`% away from the mark, in the profitable direction for TP ('t') and the losing one for SL ('s')."""
+    up = (side == "long") == (kind == "t")
+    return float(f"{mark * (1 + pct / 100 if up else 1 - pct / 100):.6g}")
 
 
 def is_eval(ch: dict, plan: dict) -> bool:
@@ -294,43 +358,54 @@ def account_block(ch: dict, plan: dict, pos: list[dict], mids: dict[str, float],
     st = ch["status"]
     head = f"<b>{esc(plan_title(plan))} — {label(ch, plan)}</b>"
     if st == "pending_payment":
-        return head + "\nWaiting for payment confirmation."
+        return head + "\n⏳ Waiting for payment confirmation. Your challenge starts as soon as it's confirmed."
     if st == "failed":
-        return head + f"\n{esc(ch.get('fail_reason') or 'Rules breached')}"
+        return head + f"\n❌ {esc(ch.get('fail_reason') or 'Rules breached')}\nStart a new challenge on the dashboard to try again."
     m = metrics(ch, plan, pos, mids)
     used = sum(float(p["margin"]) for p in pos)
+    start = float(ch["starting_balance"])
     lines = [
         head,
-        f"Equity <b>{usd(m['equity'])}</b> · balance {usd(ch['balance'])} · open PnL {usd(m['upnl'], True)}",
-        f"Margin used {usd(used)} · available {usd(max(0.0, m['equity'] - used))}",
+        "",
+        f"💰 Equity <b>{usd(m['equity'])}</b> ({usd(m['equity'] - start, True)} vs start)",
+        f"🏦 Balance {usd(ch['balance'])} · open PnL {sq(m['upnl'])} {usd(m['upnl'], True)}",
+        f"🧮 Margin used {usd(used)} · available <b>{usd(max(0.0, m['equity'] - used))}</b>",
+        "",
     ]
     if is_eval(ch, plan) and stats is not None:
         req = float(plan["win_rate_required_pct"])
         mind = int(plan.get("min_trading_days") or 0)
-        lines.append(f"Win rate {bar(stats['win_rate'] / req if req else 0)} {stats['win_rate']:.0f}% / {req:g}% ({stats['wins']}/{stats['trades']} trades)")
+        lines.append("<b>🎯 Evaluation — what you need to pass</b>")
+        lines.append(f"Win rate  {bar(stats['win_rate'] / req if req else 0)}  <b>{stats['win_rate']:.0f}%</b> / {req:g}% needed")
+        lines.append(f"   {stats['wins']} winning of {stats['trades']} closed trades (liquidations count as losses)")
         if mind:
-            lines.append(f"Days     {bar(stats['days'] / mind)} {stats['days']} / {mind} trading days")
+            lines.append(f"Trading days  {bar(stats['days'] / mind)}  <b>{stats['days']}</b> / {mind}")
+            lines.append("   days on which you closed at least one trade")
         if stats["ends"]:
-            lines.append(f"Time left {left(stats['ends'])}")
-        lines.append("<i>Pass: win rate + trading days reached, with no open positions.</i>")
+            lines.append(f"⏳ Time left <b>{left(stats['ends'])}</b>")
+        lines.append("<i>Pass = win rate and trading days reached, with no open positions.</i>")
+        lines.append("")
     else:
         target = plan.get("phase1_target_pct") if ch["phase"] == 1 else plan.get("phase2_target_pct") if ch["phase"] == 2 else None
         if target:
-            start = float(ch["starting_balance"])
             gain = (float(ch["balance"]) - start) / start * 100
-            lines.append(f"Target  {bar(gain / float(target))} {gain:.1f}% of {float(target):g}%")
+            lines.append("<b>🎯 Profit target</b>")
+            lines.append(f"{bar(gain / float(target))}  <b>{gain:.1f}%</b> of {float(target):g}%")
             if gain >= float(target) and pos:
                 lines.append("↳ Target reached — close open positions to advance.")
+            lines.append("")
+    lines.append("<b>🛡 Risk limits</b> <i>(🟩 safe · 🟨 careful · 🟥 danger)</i>")
+    lines.append(f"Drawdown  {risk_bar(m['dd_used'])}  <b>{m['dd_pct']:.2f}%</b> of {float(plan['max_drawdown_pct']):g}% max")
+    lines.append("   measured from your starting balance — hit it and the challenge fails")
     if m["has_daily"]:
-        lines.append(f"Daily   {bar(m['dl_used'])} {m['dl_pct']:.2f}% of {float(plan['max_daily_loss_pct']):g}%")
-    lines.append(f"Drawdn  {bar(m['dd_used'])} {m['dd_pct']:.2f}% of {float(plan['max_drawdown_pct']):g}%")
+        lines.append(f"Daily loss  {risk_bar(m['dl_used'])}  <b>{m['dl_pct']:.2f}%</b> of {float(plan['max_daily_loss_pct']):g}% max")
     extra = []
     if plan.get("max_positions"):
-        extra.append(f"max {plan['max_positions']} positions")
+        extra.append(f"max {plan['max_positions']} positions ({len(pos)} open)")
     if plan.get("max_leverage"):
-        extra.append(f"max ×{plan['max_leverage']}")
+        extra.append(f"max leverage ×{plan['max_leverage']}")
     if extra:
-        lines.append("<i>" + " · ".join(extra) + "</i>")
+        lines.append("📌 " + " · ".join(extra))
     if m["stale"]:
         lines.append("<i>Some prices unavailable — open PnL is partial.</i>")
     return "\n".join(lines)
@@ -395,7 +470,7 @@ async def alert_admins(text: str) -> None:
 # --------------------------------------------------------------------------- data helpers
 
 LINK_COLS = "user_id,chat_id,notify,can_close,can_trade,tg_username"
-POS_COLS = "id,user_id,challenge_id,market,side,size_usd,leverage,margin,entry_price,exit_price,qty,realized_pnl,status,opened_at,closed_at"
+POS_COLS = "id,user_id,challenge_id,market,side,size_usd,leverage,margin,entry_price,exit_price,qty,realized_pnl,tp_price,sl_price,status,opened_at,closed_at"
 PLAN_COLS = "challenge_plans(name,size_usd,max_daily_loss_pct,max_drawdown_pct,phase1_target_pct,phase2_target_pct,max_leverage,max_positions,win_rate_required_pct,eval_days,min_trading_days)"
 CH_COLS = f"id,user_id,status,phase,starting_balance,balance,day_start_equity,day_started_on,fail_reason,started_at,created_at,{PLAN_COLS}"
 
@@ -448,48 +523,131 @@ async def snapshot(link: dict) -> dict:
 # --------------------------------------------------------------------------- screens: home & lists
 
 HELP = (
-    f"<b>{esc(BRAND)} bot</b>\n\n"
-    "Everything is on the buttons — tap <b>Open trade</b> to enter a position, <b>Positions</b> to manage or close, "
-    "<b>Account</b> for your evaluation and risk limits.\n\n"
-    "Commands: /home /trade /positions /account /history /prices /close /closeall /settings /unlink\n"
-    "Alerts: position opened / closed / liquidated, challenge status changes, risk warnings, payouts."
+    f"📖 <b>{esc(BRAND)} guide</b>\n\n"
+    "Everything works with buttons — you rarely need to type. Pick a topic:"
 )
+
+GUIDES = {
+    "start": (
+        "🚀 <b>Getting started</b>\n\n"
+        "1️⃣ <b>Link</b> — generate a code on the dashboard, then send <code>/link CODE</code> here (codes last 10 minutes).\n"
+        "2️⃣ <b>Trade</b> — tap ➕ <b>Open trade</b> and follow the steps: market → long/short → leverage → size → confirm.\n"
+        "3️⃣ <b>Manage</b> — 📊 <b>Positions</b> shows live PnL with 🟩/🟥 meters. Tap one to set 🎯 take-profit / 🛑 stop-loss or close it.\n"
+        "4️⃣ <b>Track</b> — 🏦 <b>Account</b> shows your evaluation progress and risk limits; 📜 <b>History</b> your closed trades.\n\n"
+        "The menu edits itself when you tap a button. Tap 🔄 <b>Refresh</b> to reload prices."
+    ),
+    "trade": (
+        "➕ <b>How trading works</b>\n\n"
+        "<b>Market order</b> — fills immediately at the current price.\n"
+        "<b>Limit order</b> — you choose a price and it waits. A long fills when the price falls to it, a short when it rises to it. "
+        "See and cancel them in 🧾 Orders.\n"
+        "<b>Leverage</b> — size = margin × leverage. ×10 means $100 of margin controls a $1,000 position. More leverage = bigger "
+        "gains <i>and</i> losses per price move.\n"
+        "<b>Size</b> — the value of the position (minimum $10).\n"
+        "<b>Margin</b> — equity locked while a position is open (size ÷ leverage). Available margin = equity − margin used.\n\n"
+        "🎯 <b>Take profit</b> closes a position automatically in profit; 🛑 <b>stop loss</b> closes it to cap the loss. "
+        "Long: TP above the price, SL below. Short: the opposite.\n\n"
+        "TP/SL, limit orders, liquidation and drawdown are checked every minute — even when you're offline."
+    ),
+    "rules": (
+        "📏 <b>Rules &amp; evaluation</b>\n\n"
+        "Your exact numbers are on 🏦 <b>Account</b>. In general:\n"
+        "• <b>Win rate</b> — share of closed trades that ended in profit. Liquidations count as losses.\n"
+        "• <b>Trading days</b> — days on which you closed at least one trade; a minimum is required.\n"
+        "• <b>Time limit</b> — the evaluation has a deadline.\n"
+        "• <b>Max drawdown</b> — if equity falls this far below your starting balance, the challenge fails and positions are closed.\n"
+        "• <b>Daily loss</b> — some plans also cap the loss within a single day.\n"
+        "• <b>Max positions / leverage</b> — capped per plan.\n"
+        "• <b>Liquidation</b> — if equity falls to the maintenance level, positions are liquidated.\n\n"
+        "<b>To pass:</b> reach the win rate and trading days with no open positions."
+    ),
+    "alerts": (
+        "🔔 <b>Alerts</b>\n\n"
+        "You get a message when:\n"
+        "• 📈 a position opens, or a limit order fills\n"
+        "• 🟩/🟥 a position closes — with a note if 🎯 TP or 🛑 SL was hit, or 💥 it was liquidated\n"
+        "• ⚠️ drawdown or daily loss reaches 80% of the limit\n"
+        "• ⏰ your evaluation has less than 24h left\n"
+        "• ✅ your challenge goes live, 🏆 you get funded, or ❌ it fails\n"
+        "• 💸 a payout is requested, approved or sent\n\n"
+        "Turn alerts on/off in ⚙️ Settings."
+    ),
+    "cmds": (
+        "⌨️ <b>Commands</b>\n\n"
+        "/home — main menu\n/trade — open a position\n/positions — positions, TP/SL, close\n/orders — limit orders\n"
+        "/account — evaluation and risk limits\n/history — closed trades\n/prices — live prices\n"
+        "/closeall — close everything\n/settings — alerts and link\n/guide — this guide\n/unlink — disconnect this chat"
+    ),
+}
+
+GUIDE_KB = kb(
+    [btn("🚀 Start", "g:start"), btn("➕ Trading", "g:trade")],
+    [btn("📏 Rules", "g:rules"), btn("🔔 Alerts", "g:alerts")],
+    [btn("⌨️ Commands", "g:cmds"), HOME_BTN],
+)
+
+
+async def screen_guide(t: Target, topic: Optional[str] = None) -> None:
+    if topic in GUIDES:
+        return await show(t, GUIDES[topic], kb([btn("📖 Guide", "g"), HOME_BTN]))
+    await show(t, HELP, GUIDE_KB)
 
 
 def link_prompt() -> str:
     return (
-        f'Link your account first: generate a code on the <a href="{esc(DASHBOARD)}">dashboard</a>, '
-        "then send <code>/link CODE</code>."
+        "🔗 <b>Link your account first</b>\n\n"
+        f'1. Open the <a href="{esc(DASHBOARD)}">dashboard</a> and generate a link code\n'
+        "2. Send it here: <code>/link CODE</code>\n\nCodes expire after 10 minutes."
     )
 
 
 def home_text(s: dict, name: str) -> str:
-    head = f"<b>{esc(BRAND)}</b> · hi {esc(name)}"
+    lines = [f"🏦 <b>{esc(BRAND)}</b> — trading console", f"Hi {esc(name)} 👋", ""]
     ch, plan = s["ch"], s["plan"]
     if not ch or not plan:
-        return head + f'\n\nNo challenge yet — start one on the <a href="{esc(DASHBOARD)}">dashboard</a>.'
-    lines = [head, "", f"<b>{esc(plan_title(plan))}</b> — {label(ch, plan)}"]
+        lines.append(f'You don\'t have a challenge yet.\nPick a plan on the <a href="{esc(DASHBOARD)}">dashboard</a> to start trading.')
+        lines.append("\n📖 New here? Tap <b>Guide</b> below.")
+        return "\n".join(lines)
+    lines.append(f"<b>{esc(plan_title(plan))}</b> — {label(ch, plan)}")
     if ch["status"] in ACTIVE:
         m = s["m"]
-        lines.append(f"Equity <b>{usd(m['equity'])}</b> · available {usd(s['available'])}")
-        lines.append(f"Open PnL <b>{usd(m['upnl'], True)}</b> · {len(s['chpos'])} open position{'s' if len(s['chpos']) != 1 else ''}")
+        n = len(s["chpos"])
+        lines += [
+            f"💰 Equity <b>{usd(m['equity'])}</b> · balance {usd(ch['balance'])}",
+            f"🧮 Available margin <b>{usd(s['available'])}</b> · used {usd(s['used'])}",
+            f"📊 Open PnL {sq(m['upnl'])} <b>{usd(m['upnl'], True)}</b> · {n} open position{'s' if n != 1 else ''}",
+        ]
         st = s.get("stats")
         if st is not None:
             req = float(plan["win_rate_required_pct"])
-            lines.append(f"Win rate {st['win_rate']:.0f}% / {req:g}% · {st['trades']} trades · {st['days']}/{int(plan.get('min_trading_days') or 0)} days · {left(st['ends'])} left")
+            mind = int(plan.get("min_trading_days") or 0)
+            lines += [
+                "",
+                "🎯 <b>Evaluation</b>",
+                f"Win rate  {bar(st['win_rate'] / req if req else 0)}  {st['win_rate']:.0f}% / {req:g}%",
+                f"Trades {st['trades']} · wins {st['wins']} · days {st['days']}/{mind} · ⏳ {left(st['ends'])} left",
+            ]
+        lines += ["", f"🛡 Drawdown {risk_bar(m['dd_used'])} {m['dd_pct']:.1f}% of {float(plan['max_drawdown_pct']):g}%"]
         if m["stale"]:
             lines.append("<i>Prices unavailable — PnL is partial.</i>")
+        tip = (
+            "💡 Tap <b>Open trade</b> to place your first order."
+            if n == 0
+            else "💡 Tap <b>Positions</b> to set 🎯 take-profit / 🛑 stop-loss or close."
+        )
+        lines += ["", tip]
     elif ch["status"] == "failed":
-        lines.append(esc(ch.get("fail_reason") or "Rules breached"))
-    lines.append("\nTap Refresh to update prices.")
+        lines.append(f"❌ {esc(ch.get('fail_reason') or 'Rules breached')}")
+    lines.append(f"<i>Updated {now_utc().strftime('%H:%M:%S')} UTC — tap 🔄 Refresh for live prices.</i>")
     return "\n".join(lines)
 
 
 HOME_KB = kb(
     [btn("➕ Open trade", "o")],
-    [btn("📊 Positions", "p"), btn("🏦 Account", "a")],
-    [btn("📜 History", "hi"), btn("💹 Prices", "pr")],
-    [btn("❌ Close all", "ca"), btn("⚙️ Settings", "s")],
+    [btn("📊 Positions", "p"), btn("🧾 Orders", "or")],
+    [btn("🏦 Account", "a"), btn("📜 History", "hi")],
+    [btn("💹 Prices", "pr"), btn("❌ Close all", "ca")],
+    [btn("📖 Guide", "g"), btn("⚙️ Settings", "s")],
     [url_btn(), btn("🔄 Refresh", "h")],
 )
 
@@ -504,17 +662,33 @@ async def screen_positions(t: Target, link: dict) -> None:
     s = await snapshot(link)
     pos, mids = s["pos"], s["mids"]
     if not pos:
-        return await show(t, "No open positions.", kb([btn("➕ Open trade", "o")], [HOME_BTN, btn("🔄 Refresh", "p")]))
-    shown = pos[:10]
+        return await show(
+            t,
+            "📊 <b>Positions</b>\n\nYou have no open positions.\n\n"
+            "💡 Tap <b>Open trade</b> to place a market or limit order. Once it's open it appears here with a live 🟩/🟥 PnL meter, "
+            "and you can set 🎯 take-profit / 🛑 stop-loss or close it.",
+            kb([btn("➕ Open trade", "o")], [HOME_BTN, btn("🔄 Refresh", "p")]),
+        )
     total = sum(upnl(p, mids[p["market"]]) for p in pos if p["market"] in mids)
-    text = f"<b>Open positions ({len(pos)})</b> · PnL <b>{usd(total, True)}</b>\n\n" + "\n\n".join(pos_block(p, mids.get(p["market"])) for p in shown)
+    longs = sum(float(p["size_usd"]) for p in pos if p["side"] == "long")
+    shorts = sum(float(p["size_usd"]) for p in pos if p["side"] == "short")
+    used = sum(float(p["margin"]) for p in pos)
+    shown = pos[:6]
+    head = [
+        f"📊 <b>Open positions ({len(pos)})</b>",
+        f"{sq(total)} Total PnL <b>{usd(total, True)}</b> · margin used {usd(used)}",
+        f"{split_bar(longs, shorts)}  🟩 long {usd(longs)} · 🟥 short {usd(shorts)}",
+    ]
+    text = "\n".join(head) + "\n\n" + "\n\n".join(pos_block(p, mids.get(p["market"])) for p in shown)
     if len(pos) > len(shown):
         text += f"\n\n…and {len(pos) - len(shown)} more"
+    text += "\n\n<i>Meter: each 🟩/🟥 box = 10% return on margin.</i>\n👆 <i>Tap a position to set TP/SL or close it.</i>"
     rows = []
-    for p in shown:
+    for p in pos[:10]:
         pl = upnl(p, mids[p["market"]]) if p["market"] in mids else None
         tag = f" · {usd(pl, True)}" if pl is not None else ""
-        rows.append([btn(f"{p['market']} {p['side'].upper()} ×{p['leverage']}{tag}", f"pd:{p['id']}")])
+        icon = sq(pl) if pl is not None else "⚪"
+        rows.append([btn(f"{icon} {p['market']} {p['side'].upper()} ×{p['leverage']}{tag}", f"pd:{p['id']}")])
     rows.append([btn("❌ Close all", "ca"), btn("🔄 Refresh", "p")])
     rows.append([btn("➕ Open trade", "o"), HOME_BTN])
     await show(t, text, kb(*rows))
@@ -526,20 +700,29 @@ async def screen_position(t: Target, link: dict, pid: str) -> None:
         return await show(t, "That position is no longer open.", kb([btn("📊 Positions", "p"), HOME_BTN]))
     mids = await prices.get()
     p = rows[0]
+    note = (
+        "\n\n<i>🎯 TP closes it in profit, 🛑 SL caps the loss. "
+        + ("Long: TP above, SL below the price." if p["side"] == "long" else "Short: TP below, SL above the price.")
+        + "</i>"
+    )
     await show(
         t,
-        pos_block(p, mids.get(p["market"])),
-        kb([btn("❌ Close position", f"c:{pid}")], [btn("🔄 Refresh", f"pd:{pid}"), btn("⬅ Positions", "p")]),
+        "<b>Position</b>\n\n" + pos_block(p, mids.get(p["market"]), full=True) + note,
+        kb(
+            [btn("🎯 Take profit", f"tp:t:{pid}"), btn("🛑 Stop loss", f"tp:s:{pid}")],
+            [btn("❌ Close position", f"c:{pid}")],
+            [btn("🔄 Refresh", f"pd:{pid}"), btn("⬅ Positions", "p")],
+        ),
     )
 
 
 async def screen_account(t: Target, link: dict) -> None:
     s = await snapshot(link)
     if not s["chs"]:
-        return await show(t, f'No challenges yet — pick a plan on the <a href="{esc(DASHBOARD)}">dashboard</a>.', kb([HOME_BTN]))
+        return await show(t, f'🏦 <b>Account</b>\n\nNo challenges yet — pick a plan on the <a href="{esc(DASHBOARD)}">dashboard</a>.', kb([HOME_BTN]))
     ch, plan = s["ch"], s["plan"]
     text = account_block(ch, plan, s["chpos"], s["mids"], s.get("stats")) if plan and "chpos" in s else "No challenge data."
-    await show(t, text, kb([btn("🔄 Refresh", "a"), HOME_BTN]))
+    await show(t, "🏦 <b>Account</b>\n\n" + text, kb([btn("🔄 Refresh", "a"), btn("📜 History", "hi")], [btn("📖 Rules", "g:rules"), HOME_BTN]))
 
 
 async def screen_history(t: Target, link: dict) -> None:
@@ -548,17 +731,31 @@ async def screen_history(t: Target, link: dict) -> None:
         {"select": POS_COLS, "user_id": f"eq.{link['user_id']}", "status": "in.(closed,liquidated)", "order": "closed_at.desc", "limit": "10"},
     )
     if not rows:
-        return await show(t, "No closed trades yet.", kb([HOME_BTN]))
-    lines = []
-    for p in rows:
-        pl = float(p.get("realized_pnl") or 0)
-        tag = " (liquidated)" if p["status"] == "liquidated" else ""
-        lines.append(
-            f"{dot(pl)} <b>{esc(p['market'])}</b> {p['side'].upper()} ×{p['leverage']} "
-            f"{price(p['entry_price'])} → {price(p['exit_price'])} · <b>{usd(pl, True)}</b>{tag}"
+        return await show(
+            t,
+            "📜 <b>History</b>\n\nNo closed trades yet.\n\n💡 Closed positions show up here with 🟩 for a win and 🟥 for a loss.",
+            kb([btn("➕ Open trade", "o"), HOME_BTN]),
         )
-    total = sum(float(p.get("realized_pnl") or 0) for p in rows)
-    await show(t, "<b>Last closed trades</b>\n\n" + "\n".join(lines) + f"\n\nNet: <b>{usd(total, True)}</b>", kb([btn("🔄 Refresh", "hi"), HOME_BTN]))
+    pls = [float(p.get("realized_pnl") or 0) for p in rows]
+    wins = sum(1 for p, x in zip(rows, pls) if p["status"] == "closed" and x > 0)
+    n = len(rows)
+    streak = "".join(sq(x) for x in reversed(pls))  # oldest -> newest
+    lines = []
+    for p, pl in zip(rows, pls):
+        tag = " 💥 liquidated" if p["status"] == "liquidated" else close_reason(p)
+        day = str(p.get("closed_at") or "")[5:10]
+        lines.append(
+            f"{sq(pl)} <b>{esc(p['market'])}</b> {p['side'].upper()} ×{p['leverage']} · "
+            f"{price(p['entry_price'])} → {price(p['exit_price'])} · <b>{usd(pl, True)}</b>{tag} <i>{day}</i>"
+        )
+    text = (
+        f"📜 <b>History</b> — last {n} trades\n"
+        f"{streak}  <i>(oldest → newest)</i>\n"
+        f"🟩 {wins} wins · 🟥 {n - wins} losses · {wins / n * 100:.0f}% win rate\n"
+        f"Net {sq(sum(pls))} <b>{usd(sum(pls), True)}</b> · best {usd(max(pls), True)} · worst {usd(min(pls), True)}\n\n"
+        + "\n".join(lines)
+    )
+    await show(t, text, kb([btn("🔄 Refresh", "hi"), btn("🏦 Account", "a")], [HOME_BTN]))
 
 
 async def screen_prices(t: Target) -> None:
@@ -566,16 +763,24 @@ async def screen_prices(t: Target) -> None:
     if not mids:
         return await show(t, "Price feed unavailable right now.", kb([btn("🔄 Retry", "pr"), HOME_BTN]))
     lines = [f"<b>{k}</b>  {price(mids[k])}" for k in MAJORS if k in mids]
-    await show(t, "<b>Prices</b> (Hyperliquid mid)\n\n" + "\n".join(lines), kb([btn("➕ Open trade", "o")], [btn("🔄 Refresh", "pr"), HOME_BTN]))
+    text = (
+        "💹 <b>Prices</b> <i>(Hyperliquid mid)</i>\n\n" + "\n".join(lines)
+        + "\n\n💡 Tap a market below to start a trade on it. Other markets: Open trade → Other ticker."
+    )
+    rows = [[btn(f"➕ {k}", f"om:{k}") for k in MAJORS if k in mids], [btn("🔄 Refresh", "pr"), HOME_BTN]]
+    await show(t, text, kb(*rows))
 
 
 async def screen_settings(t: Target, link: dict) -> None:
-    on = lambda b: "allowed" if b else "blocked"  # noqa: E731
+    on = lambda b: "✅ allowed" if b else "⛔ blocked"  # noqa: E731
     text = (
-        "<b>Settings</b>\n\n"
-        f"Alerts: <b>{'ON' if link['notify'] else 'OFF'}</b>\n"
-        f"Closing from Telegram: {on(link['can_close'])}\n"
-        f"Opening from Telegram: {on(link['can_trade'])}"
+        "⚙️ <b>Settings</b>\n\n"
+        f"🔔 Alerts: <b>{'ON' if link['notify'] else 'OFF'}</b>\n"
+        "   Position opened/closed, TP/SL hits, risk warnings, challenge and payout updates.\n\n"
+        f"Opening trades from Telegram: {on(link['can_trade'])}\n"
+        f"Closing positions from Telegram: {on(link['can_close'])}\n"
+        "<i>These permissions are set on your account.</i>\n\n"
+        "🔌 <b>Unlink</b> disconnects this chat. Generate a new code on the dashboard to reconnect."
     )
     await show(
         t,
@@ -624,9 +829,15 @@ async def screen_markets(t: Target, link: dict) -> None:
         return await show(t, f"⚠️ {esc(err)}", kb([btn("📊 Positions", "p"), HOME_BTN]))
     plan = s["plan"]
     maxp = plan.get("max_positions")
-    slots = f" · {len(s['chpos'])}/{maxp} positions" if maxp else ""
+    slots = f"\n📌 Positions {len(s['chpos'])}/{maxp}" if maxp else ""
     text = (
-        f"<b>Open a trade</b>\nAvailable margin <b>{usd(s['available'])}</b>{slots} · max ×{max_lev(plan)}\n\nPick a market:"
+        "➕ <b>Open a trade</b>\n\n"
+        f"🧮 Available margin <b>{usd(s['available'])}</b>{slots}\n"
+        f"⚙️ Max leverage ×{max_lev(plan)}\n\n"
+        "<b>Step 1 of 4 — pick a market.</b>\n"
+        "Next you'll choose long or short, leverage and size, then confirm.\n\n"
+        "💡 Long profits when the price rises, short when it falls. Want to enter at a specific price? "
+        "Pick a market, then tap <b>Set a limit price</b>."
     )
     rows = [[btn(m, f"om:{m}") for m in MAJORS], [btn("Other ticker…", "ot")], [HOME_BTN]]
     await show(t, text, kb(*rows))
@@ -637,57 +848,178 @@ def resolve_market(mids: dict[str, float], raw: str) -> Optional[str]:
     return next((k for k in mids if k.lower() == raw), None)
 
 
-async def screen_side(t: Target, market: str) -> None:
+def lp_s(lp: float) -> str:
+    return f"{lp:.10g}" if lp and lp > 0 else "0"
+
+
+def lp_of(parts: list[str], i: int) -> float:
+    try:
+        return float(parts[i]) if len(parts) > i else 0.0
+    except ValueError:
+        return 0.0
+
+
+async def screen_side(t: Target, market: str, lp: float = 0.0) -> None:
     mids = await prices.get()
     px = f" · {price(mids[market])}" if market in mids else ""
+    kind = f"📌 <b>Limit order</b> @ {price(lp)} — waits until the market reaches it" if lp > 0 else "⚡ <b>Market order</b> — fills right away"
+    rows = [[btn("🟩 Long", f"os:{market}:L:{lp_s(lp)}"), btn("🟥 Short", f"os:{market}:S:{lp_s(lp)}")]]
+    rows.append([btn("↩ Switch to market", f"om:{market}")] if lp > 0 else [btn("📌 Set a limit price…", f"ot2:{market}")])
+    rows.append([btn("⬅ Markets", "o")])
     await show(
         t,
-        f"<b>{esc(market)}</b>{px}\nLong or short?",
-        kb([btn("🟢 Long", f"os:{market}:L"), btn("🔴 Short", f"os:{market}:S")], [btn("⬅ Markets", "o")]),
+        f"<b>{esc(market)}</b>{px}\n{kind}\n\n<b>Step 2 of 4 — long or short?</b>\n"
+        "📈 <b>Long</b> — you profit if the price goes up\n📉 <b>Short</b> — you profit if the price goes down",
+        kb(*rows),
     )
 
 
-async def screen_leverage(t: Target, link: dict, market: str, side: str) -> None:
+async def screen_leverage(t: Target, link: dict, market: str, side: str, lp: float = 0.0) -> None:
     s = await snapshot(link)
     plan = s["plan"]
     opts = lev_options(plan)
-    rows = [[btn(f"×{x}", f"ol:{market}:{side}:{x}") for x in opts[i : i + 4]] for i in range(0, len(opts), 4)]
-    rows.append([btn("⬅ Back", f"om:{market}")])
+    rows = [[btn(f"×{x}", f"ol:{market}:{side}:{x}:{lp_s(lp)}") for x in opts[i : i + 4]] for i in range(0, len(opts), 4)]
+    rows.append([btn("⬅ Back", f"om:{market}:{lp_s(lp)}")])
     word = "LONG" if side == "L" else "SHORT"
-    await show(t, f"<b>{word} {esc(market)}</b>\nChoose leverage (max ×{max_lev(plan)}):", kb(*rows))
+    lim = f" · limit @ {price(lp)}" if lp > 0 else ""
+    await show(
+        t,
+        f"{'🟩' if side == 'L' else '🟥'} <b>{word} {esc(market)}</b>{lim}\n\n<b>Step 3 of 4 — leverage</b> (max ×{max_lev(plan)})\n"
+        "Leverage multiplies your position size: size = margin × leverage.\n"
+        "Example at ×10: $100 margin controls $1,000, and a 1% price move changes your PnL by ±10% of that margin.\n\n"
+        "⚠️ Higher leverage = bigger gains <i>and</i> losses, with less room before your drawdown limit.",
+        kb(*rows),
+    )
 
 
-async def screen_size(t: Target, link: dict, market: str, side: str, lev: int) -> None:
+async def screen_size(t: Target, link: dict, market: str, side: str, lev: int, lp: float = 0.0) -> None:
     s = await snapshot(link)
     maxn = s["available"] * lev
     word = "LONG" if side == "L" else "SHORT"
     if maxn < 10:
-        return await show(t, f"Not enough margin for the $10 minimum at ×{lev}.", kb([btn("⬅ Back", f"os:{market}:{side}"), HOME_BTN]))
+        return await show(t, f"Not enough margin for the $10 minimum at ×{lev}.", kb([btn("⬅ Back", f"os:{market}:{side}:{lp_s(lp)}"), HOME_BTN]))
     opts = [(25, 25), (50, 50), (75, 75), (98, 100)]
     row = []
     for pct, shown in opts:
         sz = int(maxn * pct / 100)
         if sz >= 10:
-            row.append(btn(f"{'Max' if shown == 100 else str(shown) + '%'} · ${sz:,}", f"oz:{market}:{side}:{lev}:{sz}"))
+            row.append(btn(f"{'Max' if shown == 100 else str(shown) + '%'} · ${sz:,}", f"oz:{market}:{side}:{lev}:{sz}:{lp_s(lp)}"))
     rows = [row[i : i + 2] for i in range(0, len(row), 2)]
-    rows.append([btn("✏️ Custom amount", f"oc:{market}:{side}:{lev}")])
-    rows.append([btn("⬅ Back", f"os:{market}:{side}")])
+    rows.append([btn("✏️ Custom amount", f"oc:{market}:{side}:{lev}:{lp_s(lp)}")])
+    rows.append([btn("⬅ Back", f"os:{market}:{side}:{lp_s(lp)}")])
+    lim = f" · limit @ {price(lp)}" if lp > 0 else ""
     await show(
         t,
-        f"<b>{word} {esc(market)} ×{lev}</b>\nAvailable margin {usd(s['available'])} → max size <b>{usd(maxn)}</b>\n\nChoose position size:",
+        f"{'🟩' if side == 'L' else '🟥'} <b>{word} {esc(market)} ×{lev}</b>{lim}\n\n<b>Step 4 of 4 — position size</b>\n"
+        f"🧮 Available margin {usd(s['available'])} → biggest position at ×{lev}: <b>{usd(maxn)}</b>\n"
+        "Each button shows the position size; the margin it locks is size ÷ leverage.\n"
+        f"At max size, a 1% price move ≈ ±{usd(maxn * 0.01)}.\n\n"
+        "💡 Smaller sizes leave margin free for more positions and room to survive swings.",
         kb(*rows),
     )
 
 
-async def screen_confirm(t: Target, market: str, side: str, lev: int, size: int) -> None:
+async def screen_confirm(t: Target, market: str, side: str, lev: int, size: int, lp: float = 0.0, link: Optional[dict] = None) -> None:
     mids = await prices.get()
     word = "LONG" if side == "L" else "SHORT"
-    px = f" · est. entry {price(mids[market])}" if market in mids else ""
+    margin = size / lev
+    px = f"\nMarket now {price(mids[market])}" if market in mids else ""
+    how = f"📌 <b>Limit order</b> @ {price(lp)} — fills automatically when the price is reached." if lp > 0 else "⚡ <b>Market order</b> — executes immediately."
+    after = ""
+    if link:
+        s = await snapshot(link)
+        if s.get("plan"):
+            after = f"\n🧮 Available margin after: <b>{usd(max(0.0, s['available'] - margin))}</b> (was {usd(s['available'])})"
     text = (
-        f"<b>Confirm trade</b>\n\n{'🟢' if side == 'L' else '🔴'} <b>{word} {esc(market)}</b> ×{lev}\n"
-        f"Size {usd(size)} · margin {usd(size / lev)}{px}\n\nExecutes at market."
+        f"✅ <b>Confirm {'limit order' if lp > 0 else 'trade'}</b>\n\n"
+        f"{'🟩' if side == 'L' else '🟥'} <b>{word} {esc(market)}</b> ×{lev}\n"
+        f"Size <b>{usd(size)}</b> · margin <b>{usd(margin)}</b>{px}{after}\n"
+        f"A 1% move ≈ ±{usd(size * 0.01)} ({lev}% of margin)\n\n{how}\n"
+        "💡 After it opens, set 🎯 take-profit / 🛑 stop-loss from Positions."
     )
-    await show(t, text, kb([btn("✅ Confirm", f"oy:{market}:{side}:{lev}:{size}")], [btn("✖ Cancel", "o")]))
+    await show(t, text, kb([btn("✅ Confirm", f"oy:{market}:{side}:{lev}:{size}:{lp_s(lp)}")], [btn("✖ Cancel", "o")]))
+
+
+async def screen_tpsl(t: Target, link: dict, kind: str, pid: str) -> None:
+    rows = await db.select("positions", {"select": POS_COLS, "id": f"eq.{pid}", "user_id": f"eq.{link['user_id']}", "status": "eq.open"})
+    if not rows:
+        return await show(t, "That position is no longer open.", kb([btn("📊 Positions", "p"), HOME_BTN]))
+    p = rows[0]
+    mk = (await prices.get()).get(p["market"])
+    word = "Take profit" if kind == "t" else "Stop loss"
+    icon = "🎯" if kind == "t" else "🛑"
+    cur = p.get("tp_price" if kind == "t" else "sl_price")
+    pcts = (2, 5, 10, 25) if kind == "t" else (1, 2, 5, 10)
+    btns, est = [], []
+    if mk:
+        for pc in pcts:
+            lvl = tpsl_price(p["side"], kind, mk, pc)
+            btns.append(btn(f"{'+' if kind == 't' else '-'}{pc}% · {price(lvl)}", f"tq:{kind}:{pid}:{pc}"))
+            est.append(f"{pc}% → {price(lvl)} → <b>{usd(upnl(p, lvl), True)}</b>")
+    rows_kb = [btns[i : i + 2] for i in range(0, len(btns), 2)]
+    rows_kb.append([btn("✏️ Custom price", f"tc:{kind}:{pid}")])
+    if cur is not None:
+        rows_kb.append([btn(f"🗑 Clear {word.lower()}", f"tx:{kind}:{pid}")])
+    rows_kb.append([btn("⬅ Back", f"pd:{pid}")])
+    explain = (
+        "closes the position automatically when the price reaches it, locking in profit."
+        if kind == "t"
+        else "closes the position automatically if the price moves against you this far, capping the loss."
+    )
+    where = ("above" if kind == "t" else "below") if p["side"] == "long" else ("below" if kind == "t" else "above")
+    text = (
+        f"{icon} <b>{word}</b> — {esc(p['market'])} {p['side'].upper()}\n\n"
+        f"A {word.lower()} {explain}\nFor this {p['side']} it must be <b>{where}</b> the current price.\n\n"
+        f"Mark {price(mk) if mk else 'n/a'} · current {word.lower()}: <b>{price(cur) if cur is not None else 'none'}</b>\n"
+        + (("\n<b>Presets — price and result if hit:</b>\n" + "\n".join(est) + "\n") if est else "")
+        + "\nPick a distance below, or send an exact price."
+    )
+    await show(t, text, kb(*rows_kb))
+
+
+async def screen_orders(t: Target, link: dict) -> None:
+    rows = await db.select(
+        "orders",
+        {
+            "select": "id,market,side,size_usd,leverage,limit_price,tp_price,sl_price,created_at",
+            "user_id": f"eq.{link['user_id']}",
+            "status": "eq.open",
+            "order_type": "eq.limit",
+            "order": "created_at.desc",
+            "limit": "10",
+        },
+    )
+    if not rows:
+        return await show(
+            t,
+            "🧾 <b>Orders</b>\n\nNo resting limit orders.\n\n"
+            "💡 A limit order waits for the price you choose and fills automatically. Create one with Open trade → pick a market → "
+            "<b>Set a limit price</b>.",
+            kb([btn("➕ Open trade", "o")], [btn("🔄 Refresh", "or"), HOME_BTN]),
+        )
+    mids = await prices.get()
+    lines, kbrows = [], []
+    for o in rows:
+        extra = []
+        if o.get("tp_price") is not None:
+            extra.append(f"🎯 {price(o['tp_price'])}")
+        if o.get("sl_price") is not None:
+            extra.append(f"🛑 {price(o['sl_price'])}")
+        lp = float(o["limit_price"])
+        mk = mids.get(o["market"])
+        gap = f" · market {price(mk)} ({(lp / mk - 1) * 100:+.2f}% away)" if mk else ""
+        lines.append(
+            f"🕒 <b>{esc(o['market'])}</b> {'🟩' if o['side'] == 'long' else '🟥'} {o['side'].upper()} ×{o['leverage']} · {usd(o['size_usd'])} @ {price(lp)}{gap}"
+            + (f"\n   {' · '.join(extra)}" if extra else "")
+        )
+        kbrows.append([btn(f"✖ Cancel {o['market']} {o['side'].upper()} @ {price(lp)}", f"xo:{o['id']}")])
+    kbrows.append([btn("🔄 Refresh", "or"), HOME_BTN])
+    await show(
+        t,
+        f"🧾 <b>Open limit orders ({len(rows)})</b>\n<i>They fill automatically when the market reaches the price — even when you're offline.</i>\n\n"
+        + "\n\n".join(lines),
+        kb(*kbrows),
+    )
 
 
 # --------------------------------------------------------------------------- tracked commands (queue -> result)
@@ -707,6 +1039,19 @@ SUPPRESS: dict[str, float] = {}  # position ids opened/closed via the bot (resul
 PENDING: dict[int, tuple] = {}  # chat_id -> awaiting typed input ("ticker",) / ("size", market, side, lev)
 
 DONE_KB = kb([btn("📊 Positions", "p"), HOME_BTN])
+
+
+def chat_of(t: Target) -> int:
+    return t.message.chat.id if isinstance(t, CallbackQuery) else t.chat.id
+
+
+async def status_msg(t: Target, text: str) -> tuple[int, Optional[int]]:
+    """Show a 'working…' line and return (chat_id, message_id) so the result can replace it."""
+    if isinstance(t, CallbackQuery):
+        await show(t, text)
+        return t.message.chat.id, t.message.message_id
+    sent = await t.answer(text)
+    return t.chat.id, sent.message_id
 
 
 async def queue_close(cb: CallbackQuery, link: dict, position_id: Optional[str]) -> None:
@@ -733,16 +1078,53 @@ async def queue_close(cb: CallbackQuery, link: dict, position_id: Optional[str])
     await show(cb, "⏳ Already closing — waiting for the result…" if res.get("duplicate") else "⏳ Closing at market…")
 
 
-async def queue_open(cb: CallbackQuery, market: str, side: str, lev: int, size: int) -> None:
+async def queue_open(cb: CallbackQuery, market: str, side: str, lev: int, size: int, lp: float = 0.0) -> None:
     chat_id = cb.message.chat.id
     res = await db.rpc(
         "request_open",
-        {"p_chat_id": chat_id, "p_market": market, "p_side": "long" if side == "L" else "short", "p_size_usd": size, "p_leverage": lev},
+        {
+            "p_chat_id": chat_id,
+            "p_market": market,
+            "p_side": "long" if side == "L" else "short",
+            "p_size_usd": size,
+            "p_leverage": lev,
+            "p_limit_price": lp if lp > 0 else None,
+        },
     )
     if not res.get("ok"):
         return await show(cb, f"❌ {esc(res.get('message') or 'Could not place the order.')}", kb([btn("➕ Try again", "o"), HOME_BTN]))
     COMMANDS[res["command_id"]] = Tracked(chat_id, cb.message.message_id, time.monotonic(), [], "open")
-    await show(cb, "⏳ Placing order at market…")
+    await show(cb, "⏳ Placing limit order…" if lp > 0 else "⏳ Placing order at market…")
+
+
+async def queue_tpsl(t: Target, link: dict, pid: str, kind: str, new_price: Optional[float] = None, pct: Optional[float] = None) -> None:
+    rows = await db.select("positions", {"select": POS_COLS, "id": f"eq.{pid}", "user_id": f"eq.{link['user_id']}", "status": "eq.open"})
+    if not rows:
+        return await show(t, "That position is no longer open.", kb([btn("📊 Positions", "p"), HOME_BTN]))
+    p = rows[0]
+    if pct is not None:
+        mk = (await prices.get()).get(p["market"])
+        if mk is None:
+            return await show(t, "Price unavailable right now — try again.", kb([btn("⬅ Back", f"pd:{pid}")]))
+        new_price = tpsl_price(p["side"], kind, mk, pct)
+    tp, sl = p.get("tp_price"), p.get("sl_price")
+    if kind == "t":
+        tp = new_price
+    else:
+        sl = new_price
+    res = await db.rpc("request_tpsl", {"p_chat_id": chat_of(t), "p_position_id": pid, "p_tp": tp, "p_sl": sl})
+    if not res.get("ok"):
+        return await show(t, f"❌ {esc(res.get('message') or 'Could not update TP/SL.')}", kb([btn("⬅ Back", f"pd:{pid}"), HOME_BTN]))
+    chat_id, msg_id = await status_msg(t, "⏳ Updating TP/SL…")
+    COMMANDS[res["command_id"]] = Tracked(chat_id, msg_id, time.monotonic(), [], "tpsl")
+
+
+async def queue_cancel(cb: CallbackQuery, order_id: str) -> None:
+    res = await db.rpc("request_cancel", {"p_chat_id": cb.message.chat.id, "p_order_id": order_id})
+    if not res.get("ok"):
+        return await show(cb, f"❌ {esc(res.get('message') or 'Could not cancel.')}", kb([btn("🧾 Orders", "or"), HOME_BTN]))
+    COMMANDS[res["command_id"]] = Tracked(cb.message.chat.id, cb.message.message_id, time.monotonic(), [], "cancel")
+    await show(cb, "⏳ Cancelling order…")
 
 
 # --------------------------------------------------------------------------- handlers
@@ -778,16 +1160,24 @@ async def h_start(m: Message, command: CommandObject) -> None:
     if link:
         return await screen_home(m, link)
     await m.answer(
-        f"<b>{esc(BRAND)}</b> — trade, track and manage your challenge from Telegram.\n\n"
-        f'1. Open the <a href="{esc(DASHBOARD)}">dashboard</a> and generate a link code\n'
-        "2. Send it here: <code>/link CODE</code>\n\nCodes expire after 10 minutes.",
+        f"🏦 <b>Welcome to {esc(BRAND)}</b>\n\n"
+        "Trade and manage your challenge from Telegram:\n"
+        "• ➕ open market &amp; limit trades\n"
+        "• 🟩🟥 live positions with PnL meters\n"
+        "• 🎯 take-profit / 🛑 stop-loss and one-tap close\n"
+        "• 🏦 evaluation progress and risk limits\n"
+        "• 🔔 alerts when positions open, close or get close to a limit\n\n"
+        "<b>Get started in 2 steps</b>\n"
+        f'1️⃣ Open the <a href="{esc(DASHBOARD)}">dashboard</a>, sign in and generate a <b>link code</b>\n'
+        "2️⃣ Send it here: <code>/link CODE</code>\n\n"
+        "<i>Codes expire after 10 minutes. Only use this bot in a private chat.</i>",
         reply_markup=kb([url_btn("🌐 Open " + BRAND)]),
     )
 
 
-@router.message(Command("help"))
+@router.message(Command("help", "guide"))
 async def h_help(m: Message) -> None:
-    await m.answer(HELP, reply_markup=kb([HOME_BTN]))
+    await screen_guide(m)
 
 
 @router.message(Command("link"))
@@ -813,6 +1203,12 @@ async def h_positions(m: Message) -> None:
 async def h_trade(m: Message) -> None:
     if link := await need_link(m):
         await screen_markets(m, link)
+
+
+@router.message(Command("orders"))
+async def h_orders(m: Message) -> None:
+    if link := await need_link(m):
+        await screen_orders(m, link)
 
 
 @router.message(Command("account", "challenge"))
@@ -911,7 +1307,7 @@ async def on_cb(cb: CallbackQuery) -> None:
     if not link:
         await cb.answer()
         return await show(cb, link_prompt())
-    await cb.answer("Updated" if act in ("h", "p", "a", "hi", "pr") else None)
+    await cb.answer("Updated" if act in ("h", "p", "a", "hi", "pr", "or") else None)
 
     if act in ("h", "x"):
         PENDING.pop(cb.message.chat.id, None)
@@ -926,6 +1322,8 @@ async def on_cb(cb: CallbackQuery) -> None:
         await screen_history(cb, link)
     elif act == "pr":
         await screen_prices(cb)
+    elif act == "g":
+        await screen_guide(cb, parts[1] if len(parts) > 1 else None)
     elif act == "s":
         await screen_settings(cb, link)
     elif act == "sn":
@@ -957,28 +1355,47 @@ async def on_cb(cb: CallbackQuery) -> None:
         await show(cb, f"Close <b>all {len(pos)}</b> open positions at market?", CONFIRM_ALL)
     elif act == "cay":
         await queue_close(cb, link, None)
-    # ---- opening
+    # ---- opening (market / limit)
     elif act == "o":
         PENDING.pop(cb.message.chat.id, None)
         await screen_markets(cb, link)
     elif act == "ot":
         PENDING[cb.message.chat.id] = ("ticker", time.time())
         await show(cb, "Send the ticker you want to trade (e.g. <code>DOGE</code>).", kb([btn("✖ Cancel", "o")]))
+    elif act == "ot2":
+        PENDING[cb.message.chat.id] = ("limit", parts[1], time.time())
+        await show(cb, f"Send the limit price for <b>{esc(parts[1])}</b> (e.g. <code>67000</code>).", kb([btn("✖ Cancel", f"om:{parts[1]}")]))
     elif act == "om":
-        await screen_side(cb, parts[1])
+        await screen_side(cb, parts[1], lp_of(parts, 2))
     elif act == "os":
-        await screen_leverage(cb, link, parts[1], parts[2])
+        await screen_leverage(cb, link, parts[1], parts[2], lp_of(parts, 3))
     elif act == "ol":
-        await screen_size(cb, link, parts[1], parts[2], int(parts[3]))
+        await screen_size(cb, link, parts[1], parts[2], int(parts[3]), lp_of(parts, 4))
     elif act == "oc":
-        PENDING[cb.message.chat.id] = ("size", parts[1], parts[2], int(parts[3]), time.time())
+        PENDING[cb.message.chat.id] = ("size", parts[1], parts[2], int(parts[3]), lp_of(parts, 4), time.time())
         await show(cb, "Send the position size in USD (e.g. <code>250</code>). Minimum $10.", kb([btn("✖ Cancel", "o")]))
     elif act == "oz":
-        await screen_confirm(cb, parts[1], parts[2], int(parts[3]), int(parts[4]))
+        await screen_confirm(cb, parts[1], parts[2], int(parts[3]), int(parts[4]), lp_of(parts, 5), link)
     elif act == "oy":
         if not link["can_trade"]:
             return await show(cb, "Opening positions from Telegram is turned off for your account.", kb([HOME_BTN]))
-        await queue_open(cb, parts[1], parts[2], int(parts[3]), int(parts[4]))
+        await queue_open(cb, parts[1], parts[2], int(parts[3]), int(parts[4]), lp_of(parts, 5))
+    # ---- resting orders
+    elif act == "or":
+        await screen_orders(cb, link)
+    elif act == "xo":
+        await queue_cancel(cb, parts[1])
+    # ---- take profit / stop loss
+    elif act == "tp":
+        await screen_tpsl(cb, link, parts[1], parts[2])
+    elif act == "tq":
+        await queue_tpsl(cb, link, parts[2], parts[1], pct=float(parts[3]))
+    elif act == "tx":
+        await queue_tpsl(cb, link, parts[2], parts[1], None)
+    elif act == "tc":
+        PENDING[cb.message.chat.id] = ("tpsl", parts[1], parts[2], time.time())
+        word = "take-profit" if parts[1] == "t" else "stop-loss"
+        await show(cb, f"Send the {word} price (e.g. <code>67000</code>).", kb([btn("✖ Cancel", f"pd:{parts[2]}")]))
 
 
 @router.message(F.text & ~F.text.startswith("/"))
@@ -990,24 +1407,35 @@ async def h_text(m: Message) -> None:
         link = await get_link(m.chat.id)
         if not link:
             return await m.answer(link_prompt())
-        if pend[0] == "ticker":
+        kind = pend[0]
+        if kind == "ticker":
             market = resolve_market(await prices.get(), text)
             if not market:
                 return await m.answer("Unknown market. Try the exact ticker, e.g. <code>DOGE</code>.", reply_markup=kb([btn("⬅ Markets", "o")]))
             return await screen_side(m, market)
-        if pend[0] == "size":
-            _, market, side, lev, _ = pend
-            try:
-                size = int(float(text.replace("$", "").replace(",", "")))
-            except ValueError:
-                return await m.answer("Send a number, e.g. <code>250</code>.", reply_markup=kb([btn("⬅ Back", f"ol:{market}:{side}:{lev}")]))
+        try:
+            val = float(text.replace("$", "").replace(",", ""))
+        except ValueError:
+            return await m.answer("Send a number, e.g. <code>250</code>.", reply_markup=kb([btn("✖ Cancel", "o")]))
+        if kind == "limit":
+            if val <= 0:
+                return await m.answer("The price must be above 0.", reply_markup=kb([btn("✖ Cancel", "o")]))
+            return await screen_side(m, pend[1], val)
+        if kind == "tpsl":
+            if val <= 0:
+                return await m.answer("The price must be above 0.", reply_markup=kb([btn("⬅ Back", f"pd:{pend[2]}")]))
+            return await queue_tpsl(m, link, pend[2], pend[1], val)
+        if kind == "size":
+            _, market, side, lev, lp, _t = pend
+            size = int(val)
             s = await snapshot(link)
             maxn = int(s["available"] * lev) if s.get("plan") else 0
             if size < 10 or size > maxn:
                 return await m.answer(
-                    f"Size must be between $10 and {usd(maxn)} at ×{lev}.", reply_markup=kb([btn("⬅ Back", f"ol:{market}:{side}:{lev}")])
+                    f"Size must be between $10 and {usd(maxn)} at ×{lev}.",
+                    reply_markup=kb([btn("⬅ Back", f"ol:{market}:{side}:{lev}:{lp_s(lp)}")]),
                 )
-            return await screen_confirm(m, market, side, lev, size)
+            return await screen_confirm(m, market, side, lev, size, lp, link)
     if re.fullmatch(r"[A-Za-z0-9]{4}[- ]?[A-Za-z0-9]{4}", text) and not await get_link(m.chat.id):
         return await do_link(m, text)
     await m.answer("Tap /home to open the menu.")
@@ -1061,19 +1489,36 @@ def done_text(result: dict) -> str:
     op = result.get("opened")
     if op:
         return (
-            f"✅ <b>Opened {op['side'].upper()} {esc(op['market'])} ×{op['leverage']}</b>\n"
-            f"Size {usd(op['size_usd'])} · margin {usd(op['margin'])} · entry {price(op['entry_price'])}"
+            f"✅ <b>Position opened</b>\n\n{'🟩' if op['side'] == 'long' else '🟥'} <b>{op['side'].upper()} {esc(op['market'])}</b> ×{op['leverage']}\n"
+            f"Size {usd(op['size_usd'])} · margin {usd(op['margin'])}\nEntry {price(op['entry_price'])}\n\n"
+            "💡 Tap <b>Positions</b> to set 🎯 take-profit / 🛑 stop-loss."
         )
+    rs = result.get("resting")
+    if rs:
+        return (
+            f"🕒 <b>Limit order placed</b>\n\n{rs['side'].upper()} {esc(rs['market'])} ×{rs['leverage']} · {usd(rs['size_usd'])} @ {price(rs['limit_price'])}\n"
+            "It fills automatically when the price is reached, even if you're offline. See it under 🧾 Orders."
+        )
+    ts = result.get("tpsl")
+    if ts:
+        tp = price(ts["tp"]) if ts.get("tp") is not None else "none"
+        sl = price(ts["sl"]) if ts.get("sl") is not None else "none"
+        return f"✅ <b>TP/SL updated</b> — {esc(ts['market'])} {ts['side'].upper()}\n🎯 Take profit {tp}\n🛑 Stop loss {sl}"
+    cn = result.get("cancelled")
+    if cn:
+        return f"✅ <b>Order cancelled</b> — {esc(cn['market'])} {cn['side'].upper()} @ {price(cn['limit_price'])}"
     closed = result.get("closed") or []
     if not closed:
         return "Nothing to close — those positions were already closed."
     lines = []
     for c in closed[:12]:
         pl = float(c["realized_pnl"])
-        lines.append(f"{dot(pl)} <b>{esc(c['market'])}</b> {c['side'].upper()} · exit {price(c['exit_price'])} · <b>{usd(pl, True)}</b>")
+        ent = c.get("entry_price")
+        path = f"{price(ent)} → {price(c['exit_price'])} ({(float(c['exit_price']) / float(ent) - 1) * 100:+.2f}%)" if ent else f"exit {price(c['exit_price'])}"
+        lines.append(f"{sq(pl)} <b>{esc(c['market'])}</b> {c['side'].upper()} · {path} · <b>{usd(pl, True)}</b>")
     total = float(result.get("total_pnl") or 0)
-    head = f"✅ Closed {len(closed)} position{'s' if len(closed) != 1 else ''}"
-    return head + "\n\n" + "\n".join(lines) + f"\n\nTotal realized: <b>{usd(total, True)}</b>"
+    head = f"✅ <b>Closed {len(closed)} position{'s' if len(closed) != 1 else ''}</b>"
+    return head + "\n\n" + "\n".join(lines) + f"\n\nTotal realized {sq(total)} <b>{usd(total, True)}</b>"
 
 
 async def check_commands() -> None:
@@ -1095,7 +1540,7 @@ async def check_commands() -> None:
             COMMANDS.pop(cid, None)
             for i in t.pos_ids:
                 SUPPRESS.pop(i, None)
-            verb = "place the order" if t.kind == "open" else "close"
+            verb = {"open": "place the order", "tpsl": "update TP/SL", "cancel": "cancel the order"}.get(t.kind, "close")
             await reply_to(t, f"❌ Couldn't {verb}: {esc(r.get('error') or 'unknown error')}", DONE_KB)
         elif time.monotonic() - t.t0 > 240:
             COMMANDS.pop(cid, None)
@@ -1110,7 +1555,20 @@ async def recover_commands() -> None:
         {"select": "id,chat_id,kind", "status": "in.(pending,processing)", "created_at": f"gte.{iso(now_utc() - timedelta(minutes=10))}"},
     )
     for r in rows:
-        COMMANDS.setdefault(r["id"], Tracked(r["chat_id"], None, time.monotonic(), [], r.get("kind") or "close"))
+        COMMANDS.setdefault(r["id"], Tracked(r["chat_id"], None, time.monotonic(), [], {"set_tpsl": "tpsl", "cancel_order": "cancel"}.get(r.get("kind"), r.get("kind") or "close")))
+
+
+def close_reason(p: dict) -> str:
+    """Infer why a position closed from its exit price vs. its TP/SL."""
+    if p["status"] != "closed" or p.get("exit_price") is None:
+        return ""
+    ex, long = float(p["exit_price"]), p["side"] == "long"
+    tp, sl = p.get("tp_price"), p.get("sl_price")
+    if tp is not None and (ex >= float(tp) if long else ex <= float(tp)):
+        return " · 🎯 take profit hit"
+    if sl is not None and (ex <= float(sl) if long else ex >= float(sl)):
+        return " · 🛑 stop loss hit"
+    return ""
 
 
 async def check_positions(by_user: dict[str, dict]) -> None:
@@ -1129,17 +1587,23 @@ async def check_positions(by_user: dict[str, dict]) -> None:
             if old is None and p["id"] not in SUPPRESS and link["chat_id"] not in opening:
                 await send(
                     link["chat_id"],
-                    f"📈 Opened <b>{esc(p['market'])}</b> {p['side'].upper()} ×{p['leverage']} · {usd(p['size_usd'])} @ {price(p['entry_price'])}",
+                    f"📈 <b>Position opened</b>\n{'🟩' if p['side'] == 'long' else '🟥'} <b>{esc(p['market'])}</b> {p['side'].upper()} ×{p['leverage']}\n"
+                    f"Size {usd(p['size_usd'])} · margin {usd(p['margin'])} · entry {price(p['entry_price'])}\n"
+                    "💡 Set 🎯 TP / 🛑 SL from Positions.",
                     reply_markup=kb([btn("📊 Positions", "p")]),
                 )
         elif old in (None, "open") and p["id"] not in SUPPRESS:
             pl = float(p.get("realized_pnl") or 0)
-            title = "💥 LIQUIDATED" if p["status"] == "liquidated" else f"{dot(pl)} Closed"
+            title = "💥 <b>LIQUIDATED</b>" if p["status"] == "liquidated" else f"{sq(pl)} <b>Position closed</b>{close_reason(p)}"
+            margin = float(p.get("margin") or 0)
+            roi = f" ({pl / margin * 100:+.1f}% on margin)" if margin else ""
+            move = (float(p["exit_price"]) / float(p["entry_price"]) - 1) * 100 if p.get("exit_price") and float(p["entry_price"]) else 0.0
             await send(
                 link["chat_id"],
-                f"{title}: <b>{esc(p['market'])}</b> {p['side'].upper()} ×{p['leverage']}\n"
-                f"{price(p['entry_price'])} → {price(p['exit_price'])} · realized <b>{usd(pl, True)}</b>",
-                reply_markup=kb([btn("🏦 Account", "a")]),
+                f"{title}\n<b>{esc(p['market'])}</b> {p['side'].upper()} ×{p['leverage']}\n"
+                f"{price(p['entry_price'])} → {price(p['exit_price'])} ({move:+.2f}%)\n"
+                f"Realized PnL <b>{usd(pl, True)}</b>{roi}",
+                reply_markup=kb([btn("🏦 Account", "a"), btn("📜 History", "hi")]),
             )
 
 
@@ -1188,7 +1652,9 @@ async def risk_alerts(chs: list[dict], by_user: dict[str, dict]) -> None:
                     WARNED[key] = True
                     await send(
                         link["chat_id"],
-                        f"⚠️ <b>{lbl} at {used * 100:.0f}% of your limit</b>\n{pct:.2f}% of {float(lim):g}% allowed · equity {usd(m['equity'])}",
+                        f"⚠️ <b>{lbl} at {used * 100:.0f}% of your limit</b>\n{risk_bar(used)}\n"
+                        f"{pct:.2f}% of {float(lim):g}% allowed · equity {usd(m['equity'])}\n"
+                        "Consider reducing risk — close positions or tighten stop-losses.",
                         reply_markup=kb([btn("🏦 Account", "a"), btn("📊 Positions", "p")]),
                     )
             elif used < WARN_AT - 0.15:
@@ -1201,6 +1667,27 @@ async def risk_alerts(chs: list[dict], by_user: dict[str, dict]) -> None:
                 if timedelta(0) < ends - now_utc() < timedelta(hours=24) and key not in WARNED:
                     WARNED[key] = True
                     await send(link["chat_id"], f"⏰ <b>Your evaluation ends in {left(ends)}.</b> Check your win rate and trading days.", reply_markup=kb([btn("🏦 Account", "a")]))
+
+
+async def check_orders(by_user: dict[str, dict]) -> None:
+    since = iso(now_utc() - timedelta(minutes=15))
+    rows = await db.select(
+        "orders",
+        {
+            "select": "id,user_id,market,side,limit_price,status",
+            "order_type": "eq.limit",
+            "or": f"(status.eq.open,created_at.gte.{since})",
+        },
+    )
+    for old, o in changes("orders", rows, lambda r: r["status"]):
+        link = by_user.get(o["user_id"])
+        if o["status"] == "rejected" and old in ("open", "filled") and link and link["notify"]:
+            await send(
+                link["chat_id"],
+                f"⚠️ Limit order rejected: <b>{esc(o['market'])}</b> {o['side'].upper()} @ {price(o['limit_price'])}\n"
+                "The price was reached but the order couldn't open (max positions, margin or leverage).",
+                reply_markup=kb([btn("🧾 Orders", "or")]),
+            )
 
 
 async def check_challenges(by_user: dict[str, dict]) -> None:
@@ -1250,6 +1737,7 @@ async def watcher() -> None:
             by_user = {l["user_id"]: l for l in links}
             await check_commands()
             await check_positions(by_user)
+            await check_orders(by_user)
             await check_challenges(by_user)
             await check_payouts(by_user)
             LAST_TICK = time.time()
@@ -1294,7 +1782,8 @@ async def main() -> None:
         [
             BotCommand(command="home", description="Main menu"),
             BotCommand(command="trade", description="Open a position"),
-            BotCommand(command="positions", description="Open positions / close"),
+            BotCommand(command="positions", description="Positions, TP/SL, close"),
+            BotCommand(command="orders", description="Resting limit orders"),
             BotCommand(command="account", description="Challenge status and risk limits"),
             BotCommand(command="history", description="Last closed trades"),
             BotCommand(command="prices", description="Live market prices"),

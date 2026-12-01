@@ -1,3 +1,6 @@
--- Already applied to the Elyfund project (migration "bot_open_positions"). Kept here for reference.
--- Adds queued "open" commands for the Telegram bot: params column, kind check, can_trade flag, bot.request_open + public wrapper.
--- See also migration "bot_public_wrappers" (public.bot_link_account / bot_request_close / bot_unlink).
+-- Reference only; all of these are already applied to the Elyfund project:
+--   bot_public_wrappers        public.bot_link_account / bot_request_close / bot_unlink (service role only)
+--   bot_open_positions         bot_commands.params, can_trade flag, queued "open"
+--   enable_pg_net_for_bot_executor   create extension pg_net (bot.kick_executor needs net.http_post; without it commands stay pending)
+--   bot_tpsl_limit_orders      bot.request_open (limit/TP/SL), bot.request_tpsl, bot.request_cancel + public wrappers
+-- Edge function: supabase/functions/bot-executor (v4) - queue worker + 1-minute monitor (TP/SL, limit fills, liquidation, drawdown).
