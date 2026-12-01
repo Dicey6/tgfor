@@ -106,8 +106,9 @@ class DB:
     async def patch(self, table: str, params: dict[str, str], body: dict) -> None:
         await self._req("PATCH", f"/{table}", params=params, json=body)
 
-    async def rpc(self, fn: str, args: dict, schema: str = "bot") -> Any:
-        return (await self._req("POST", f"/rpc/{fn}", json=args, headers={"Content-Profile": schema})).json()
+    async def rpc(self, fn: str, args: dict) -> Any:
+        """Calls public.bot_<fn>, a service-role-only wrapper around bot.<fn>."""
+        return (await self._req("POST", f"/rpc/bot_{fn}", json=args)).json()
 
 
 class Prices:
@@ -876,13 +877,9 @@ async def health(_: web.Request) -> web.Response:
 async def probe_schema() -> None:
     try:
         await db.rpc("unlink", {"p_chat_id": 0})  # harmless: returns not_linked
-        log.info("Supabase 'bot' schema is reachable")
+        log.info("Supabase bot wrappers reachable")
     except DBError as e:
-        log.error(
-            "Cannot call the 'bot' schema (%s). In Supabase go to Settings -> API -> Exposed schemas and add 'bot', "
-            "or linking and closing will fail.",
-            e,
-        )
+        log.error("Cannot call public.bot_* functions (%s). Check SUPABASE_URL and that SUPABASE_SERVICE_ROLE_KEY is the service role key.", e)
 
 
 async def main() -> None:
