@@ -1,0 +1,3 @@
+-- Already applied to the Elyfund project (migration "bot_open_positions"). Kept here for reference.
+-- Adds queued "open" commands for the Telegram bot: params column, kind check, can_trade flag, bot.request_open + public wrapper.
+-- See also migration "bot_public_wrappers" (public.bot_link_account / bot_request_close / bot_unlink).
